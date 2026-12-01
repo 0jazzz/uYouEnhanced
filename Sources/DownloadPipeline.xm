@@ -71,6 +71,18 @@ static UYTStreamFormat *UYTStreamFormatFromDict(NSDictionary *f, NSString *url, 
     sf.mimeType = f[@"mimeType"];
     sf.bitrate = [f[@"bitrate"] longLongValue];
     sf.qualityLabel = f[@"qualityLabel"];
+    // Videos with auto-dubbed languages list one audio stream per language, all
+    // with the same itag/bitrate. Without this the first one (often a dub) wins.
+    NSString *xtags = @"";
+    NSURLComponents *urlParts = [NSURLComponents componentsWithString:url ?: @""];
+    for (NSURLQueryItem *q in urlParts.queryItems ?: @[]) {
+        if ([q.name isEqualToString:@"xtags"]) { xtags = q.value ?: @""; break; }
+    }
+    NSDictionary *track = [f[@"audioTrack"] isKindOfClass:[NSDictionary class]] ? f[@"audioTrack"] : nil;
+    BOOL isDefault = [track[@"audioIsDefault"] boolValue];
+    BOOL isDubbed = [track[@"isAutoDubbed"] boolValue] || [xtags containsString:@"acont=dubbed"];
+    sf.isOriginalAudio = !isDubbed && (isDefault || !track || [xtags containsString:@"acont=original"]);
+    sf.isDRCAudio = [xtags containsString:@"drc=1"];
     NSString *m = (sf.mimeType ?: @"").lowercaseString;
     if (fromMuxedList) {
         sf.hasVideo = YES;
@@ -569,6 +581,10 @@ static NSInteger UYTFormatContainerRank(UYTStreamFormat *f) {
 
  static BOOL UYTFormatIsBetter(UYTStreamFormat *candidate, UYTStreamFormat *current) {
     if (!current) return YES;
+    if (candidate.hasAudio && !candidate.hasVideo && current.hasAudio && !current.hasVideo) {
+        if (candidate.isOriginalAudio != current.isOriginalAudio) return candidate.isOriginalAudio;
+        if (candidate.isDRCAudio != current.isDRCAudio) return !candidate.isDRCAudio;
+    }
     NSInteger cc = UYTFormatContainerRank(candidate), cu = UYTFormatContainerRank(current);
     if (cc != cu) return cc < cu;
     NSInteger kc = UYTFormatCodecRank(candidate), ku = UYTFormatCodecRank(current);

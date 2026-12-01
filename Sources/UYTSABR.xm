@@ -1,6 +1,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import "UYTMediaKit.h"
@@ -226,8 +227,20 @@ static YMSABRFormat *SABRParseFormatId(NSData *fmt) {
     return r;
 }
 
+static NSInteger SABRFormatScore(YMSABRFormat *fmt) {
+    if (!fmt.xtags.length) return 40;
+    NSString *x = [[[NSString alloc] initWithData:fmt.xtags encoding:NSUTF8StringEncoding] lowercaseString] ?: @"";
+    NSInteger score = 0;
+    if ([x containsString:@"acont=original"]) score += 100;
+    if ([x containsString:@"dubbed"]) score -= 100;
+    if ([x containsString:@"descriptive"]) score -= 50;
+    if ([x containsString:@"drc=1"]) score -= 20;
+    return score;
+}
+
 static YMSABRFormat *SABRResolveFormat(NSData *body, uint64_t itag) {
     YMSABRFormat *result = [YMSABRFormat new];
+    __block NSInteger bestScore = NSIntegerMin;
     SABRIterateTopLevel(body, ^BOOL(uint64_t f5, int w5, NSUInteger fs, NSUInteger fe, NSUInteger ps5, NSUInteger pl5) {
         if (f5 != kSABRReqUstreamerConfig || w5 != kProtoWireLengthDelimited) return YES;
         NSData *avail = [body subdataWithRange:NSMakeRange(ps5, pl5)];
@@ -238,7 +251,9 @@ static YMSABRFormat *SABRResolveFormat(NSData *body, uint64_t itag) {
                 if (f6 != kSABRAvailList || w6 != kProtoWireLengthDelimited) return YES;
                 YMSABRFormat *fmt = SABRParseFormatId([inner subdataWithRange:NSMakeRange(ps6, pl6)]);
                 if (fmt.itag == itag) {
-                    if (!result.found || (result.xtags.length == 0 && fmt.xtags.length > 0)) {
+                    NSInteger score = SABRFormatScore(fmt);
+                    if (!result.found || score > bestScore) {
+                        bestScore = score;
                         result.itag = fmt.itag; result.lastModified = fmt.lastModified;
                         result.xtags = fmt.xtags; result.found = YES;
                     }
@@ -367,9 +382,12 @@ static NSData *gCapPlainBody;
 static NSDictionary *gCapHeaders;
 static NSTimeInterval gCapExpire;
 static NSString *gCapVideoID;
-static BOOL gSABRCancel;
+static NSString *gActivePlayerVideoID;
+static NSMutableDictionary<NSString *, NSDictionary *> *gCapStore;
+static uint64_t gSABRCancelGen;
 
 static NSString *SABRCurrentVideoID(void) {
+    if (gActivePlayerVideoID.length) return gActivePlayerVideoID;
     @try {
         Class pm = NSClassFromString(@"PlayerManager");
         if (pm && [pm respondsToSelector:@selector(sharedInstance)]) {
@@ -390,6 +408,81 @@ static NSTimeInterval SABRExpireFromURL(NSURL *url) {
     return 0;
 }
 
+static void SABRSaveCaptureForVideo(NSString *vid, NSURL *url, NSData *body, NSDictionary *hdrs, NSTimeInterval expire) {
+    if (!vid.length || !url || !body.length) return;
+    if (!gCapStore) gCapStore = [NSMutableDictionary dictionary];
+    gCapStore[vid] = @{
+        @"url": url,
+        @"body": body,
+        @"headers": hdrs ?: @{},
+        @"expire": @(expire),
+    };
+    if (gCapStore.count > 12) {
+        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+        NSMutableArray *expired = [NSMutableArray array];
+        [gCapStore enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSDictionary *v, BOOL *stop) {
+            if ([v[@"expire"] doubleValue] < now + 60) [expired addObject:k];
+        }];
+        [gCapStore removeObjectsForKeys:expired];
+    }
+}
+
+static BOOL SABRResolveCaptureSnapshot(NSString *videoID, NSURL **outURL, NSData **outBody, NSDictionary **outHeaders, NSTimeInterval *outExpire) {
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if (videoID.length && gCapStore[videoID]) {
+        NSDictionary *entry = gCapStore[videoID];
+        NSTimeInterval exp = [entry[@"expire"] doubleValue];
+        NSURL *u = entry[@"url"];
+        NSData *b = entry[@"body"];
+        if (u && b.length && exp > now + 60) {
+            if (outURL) *outURL = u;
+            if (outBody) *outBody = b;
+            if (outHeaders) *outHeaders = entry[@"headers"] ?: @{};
+            if (outExpire) *outExpire = exp;
+            return YES;
+        }
+    }
+    if (gCapURL && gCapPlainBody.length && gCapExpire > now + 60) {
+        if (!videoID.length || !gCapVideoID.length || [gCapVideoID isEqualToString:videoID]) {
+            if (outURL) *outURL = gCapURL;
+            if (outBody) *outBody = gCapPlainBody;
+            if (outHeaders) *outHeaders = gCapHeaders ?: @{};
+            if (outExpire) *outExpire = gCapExpire;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+@interface YTPlayerViewController : UIViewController
+@end
+
+%hook YTPlayerViewController
+- (void)playbackController:(id)arg1 didActivateVideo:(id)arg2 withPlaybackData:(id)arg3 {
+    %orig;
+    @try {
+        id player = (id)self;
+        NSString *vid = nil;
+        if ([player respondsToSelector:@selector(currentVideoID)]) {
+            vid = [player performSelector:@selector(currentVideoID)];
+        }
+        if (!vid.length && [arg2 respondsToSelector:@selector(videoId)]) {
+            vid = [arg2 performSelector:@selector(videoId)];
+        }
+        if (vid.length) {
+            NSString *vidCopy = [vid copy];
+            dispatch_async(SABRQueue(), ^{
+                gActivePlayerVideoID = vidCopy;
+                if (!gCapVideoID.length && gCapURL && gCapPlainBody.length) {
+                    gCapVideoID = vidCopy;
+                    SABRSaveCaptureForVideo(vidCopy, gCapURL, gCapPlainBody, gCapHeaders, gCapExpire);
+                }
+            });
+        }
+    } @catch (id e) {}
+}
+%end
+
 %hook HAMDataLoadRequest
 - (NSURLRequest *)buildURLRequest {
     NSURLRequest *r = %orig;
@@ -399,14 +492,24 @@ static NSTimeInterval SABRExpireFromURL(NSURL *url) {
         if ([host containsString:@"googlevideo"] && [path containsString:@"videoplayback"] &&
             [r.HTTPMethod isEqualToString:@"POST"]) {
             id me = self;
-            NSData *plain = nil; @try { plain = [me HTTPBody]; } @catch (id ex) {}
+            NSData *plain = nil;
+            @try { plain = [me HTTPBody]; } @catch (id ex) {}
+            if (!plain.length) {
+                @try { plain = r.HTTPBody; } @catch (id ex) {}
+            }
             NSURL *url = r.URL;
             NSData *plainCopy = [plain copy];
-            NSMutableDictionary *hdrs = [r.allHTTPHeaderFields mutableCopy] ?: [NSMutableDictionary dictionary];
-            dispatch_async(SABRQueue(), ^{
-                gCapURL = url; gCapPlainBody = plainCopy; gCapHeaders = hdrs; gCapExpire = SABRExpireFromURL(url);
-                gCapVideoID = [SABRCurrentVideoID() copy];
-            });
+            if (url && plainCopy.length > 0) {
+                NSMutableDictionary *hdrs = [r.allHTTPHeaderFields mutableCopy] ?: [NSMutableDictionary dictionary];
+                dispatch_async(SABRQueue(), ^{
+                    NSTimeInterval exp = SABRExpireFromURL(url);
+                    gCapURL = url; gCapPlainBody = plainCopy; gCapHeaders = hdrs; gCapExpire = exp;
+                    gCapVideoID = [SABRCurrentVideoID() copy];
+                    if (gCapVideoID.length) {
+                        SABRSaveCaptureForVideo(gCapVideoID, url, plainCopy, hdrs, exp);
+                    }
+                });
+            }
         }
     } @catch (id ex) {}
     return r;
@@ -444,17 +547,28 @@ static NSData *SABRBuildRequestBody(NSData *orig, YMSABRFormat *videoFmt, YMSABR
 
 #pragma mark - Download engine (permanent)
 
-static void SABRPostOnce(NSURL *url, NSData *body, void (^completion)(NSData *data, NSHTTPURLResponse *http, NSError *err)) {
+static NSURLSession *SABRSession(void) {
+    static NSURLSession *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 30.0;
+        cfg.timeoutIntervalForResource = 300.0;
+        s = [NSURLSession sessionWithConfiguration:cfg];
+    });
+    return s;
+}
+
+static void SABRPostOnce(NSURL *url, NSData *body, NSDictionary *headers, void (^completion)(NSData *data, NSHTTPURLResponse *http, NSError *err)) {
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"POST";
     req.HTTPBody = body;
-    [gCapHeaders enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
+    [headers enumerateKeysAndObjectsUsingBlock:^(NSString *k, NSString *v, BOOL *stop) {
         if ([k caseInsensitiveCompare:@"Content-Encoding"] == NSOrderedSame) return;
         if ([k caseInsensitiveCompare:@"Content-Length"] == NSOrderedSame) return;
         [req setValue:v forHTTPHeaderField:k];
     }];
-    NSURLSession *s = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
-    [[s dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+    [[SABRSession() dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         completion(data, [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil, err);
     }] resume];
 }
@@ -534,27 +648,38 @@ static YMSABRTrack *SABRMakeTrack(YMSABRFormat *fmt, NSString *ext) {
     return t;
 }
 
-static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
-                            void (^progress)(float fraction, unsigned long long bytesDownloaded, BOOL isAudio),
-                            void (^completion)(NSURL *videoURL, NSURL *audioURL, NSString *err)) {
+static void SABRRunDownloadForVideo(NSString *videoID, uint64_t videoItag, uint64_t audioItag,
+                                    void (^progress)(float fraction, unsigned long long bytesDownloaded, BOOL isAudio),
+                                    void (^completion)(NSURL *videoURL, NSURL *audioURL, NSString *err)) {
     dispatch_async(SABRQueue(), ^{
-        if (!gCapURL || !gCapPlainBody.length) {
+        NSURL *capURL = nil;
+        NSData *capBody = nil;
+        NSDictionary *capHeaders = nil;
+        if (!SABRResolveCaptureSnapshot(videoID, &capURL, &capBody, &capHeaders, NULL)) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil, @"No request captured yet — play the video for a few seconds first."); });
             return;
         }
         BOOL wantVideo = videoItag != 0;
-        YMSABRFormat *videoFmt = wantVideo ? SABRResolveFormat(gCapPlainBody, videoItag) : nil;
-        YMSABRFormat *audioFmt = SABRResolveFormat(gCapPlainBody, audioItag);
-        if ((wantVideo && !videoFmt.found) || !audioFmt.found) {
+        BOOL wantAudio = audioItag != 0;
+        if (!wantVideo && !wantAudio) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil, @"No video or audio itag requested"); });
+            return;
+        }
+        YMSABRFormat *videoFmt = wantVideo ? SABRResolveFormat(capBody, videoItag) : nil;
+        YMSABRFormat *audioFmt = wantAudio ? SABRResolveFormat(capBody, audioItag) : nil;
+        if ((wantVideo && !videoFmt.found) || (wantAudio && !audioFmt.found)) {
             NSString *videoState = !wantVideo ? @"n/a" : (videoFmt.found ? @"ok" : @"missing");
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil, [NSString stringWithFormat:@"format not available (video %llu:%@, audio %llu:%@)", videoItag, videoState, audioItag, audioFmt.found?@"ok":@"missing"]); });
+            NSString *audioState = !wantAudio ? @"n/a" : (audioFmt.found ? @"ok" : @"missing");
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, nil, [NSString stringWithFormat:@"format not available (video %llu:%@, audio %llu:%@)", videoItag, videoState, audioItag, audioState]); });
             return;
         }
 
-        gSABRCancel = NO;
+        uint64_t myCancelGen = gSABRCancelGen;
         YMSABRTrack *videoTrack = wantVideo ? SABRMakeTrack(videoFmt, @"mp4") : nil;
-        YMSABRTrack *audioTrack = SABRMakeTrack(audioFmt, @"m4a");
-        NSArray<YMSABRTrack *> *trackList = wantVideo ? @[videoTrack, audioTrack] : @[audioTrack];
+        YMSABRTrack *audioTrack = wantAudio ? SABRMakeTrack(audioFmt, @"m4a") : nil;
+        NSMutableArray<YMSABRTrack *> *trackList = [NSMutableArray array];
+        if (videoTrack) [trackList addObject:videoTrack];
+        if (audioTrack) [trackList addObject:audioTrack];
         YMSABRTrack *mainTrack = trackList.firstObject;
         NSMutableDictionary<NSNumber *, YMSABRTrack *> *tracks = [NSMutableDictionary dictionary];
         for (YMSABRTrack *t in trackList) tracks[@(t.format.itag)] = t;
@@ -562,7 +687,7 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
         __block int requestCount = 0;
         __block int emptyRounds = 0;
         __block BOOL finished = NO;
-        __block NSURL *currentURL = gCapURL;
+        __block NSURL *currentURL = capURL;
         NSMutableArray *box = [NSMutableArray arrayWithObject:[NSNull null]];
         void (^callRound)(void) = ^{ id r = box.firstObject; if (r && r != [NSNull null]) ((void (^)(void))r)(); };
         void (^finish)(NSString *) = ^(NSString *err) {
@@ -579,7 +704,7 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
             });
         };
         void (^round)(void) = ^{
-            if (gSABRCancel) { finish(@"cancelled"); return; }
+            if (gSABRCancelGen != myCancelGen) { finish(@"cancelled"); return; }
             if (requestCount++ >= kSABRMaxRequests) { finish(@"exceeded request cap"); return; }
 
             NSMutableArray<NSData *> *buffered = [NSMutableArray array];
@@ -591,10 +716,10 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
                 if (t.lastSequence > 0) [selected addObject:SABREncodeFormatId(t.format)];
             }
             uint64_t driveTime = mainTrack.downloadedMs;
-            NSData *body = SABRBuildRequestBody(gCapPlainBody, videoFmt, audioFmt, driveTime, buffered, selected);
+            NSData *body = SABRBuildRequestBody(capBody, videoFmt, audioFmt, driveTime, buffered, selected);
             if (!body) { finish(@"failed to build request body"); return; }
 
-            SABRPostOnce(currentURL, body, ^(NSData *data, NSHTTPURLResponse *http, NSError *err) {
+            SABRPostOnce(currentURL, body, capHeaders, ^(NSData *data, NSHTTPURLResponse *http, NSError *err) {
                 dispatch_async(SABRQueue(), ^{
                     if (err || !http) { finish([NSString stringWithFormat:@"network error: %@", err.localizedDescription ?: @"no response"]); return; }
                     if (http.statusCode != 200 || !data.length) { finish([NSString stringWithFormat:@"HTTP %ld (%lu bytes)", (long)http.statusCode, (unsigned long)data.length]); return; }
@@ -631,6 +756,12 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
     });
 }
 
+static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
+                            void (^progress)(float fraction, unsigned long long bytesDownloaded, BOOL isAudio),
+                            void (^completion)(NSURL *videoURL, NSURL *audioURL, NSString *err)) {
+    SABRRunDownloadForVideo(nil, videoItag, audioItag, progress, completion);
+}
+
 #pragma mark - Public entry (called from Download.x)
 
 @implementation YMSABR
@@ -648,8 +779,15 @@ static void SABRRunDownload(uint64_t videoItag, uint64_t audioItag,
         ^(float f, unsigned long long bytes, BOOL isAudio) { if (progress) dispatch_async(dispatch_get_main_queue(), ^{ progress(f, bytes); }); },
         ^(NSURL *videoURL, NSURL *audioURL, NSString *err) { completion(audioURL, err); });
 }
++ (void)downloadVideoItag:(int)videoItag
+                 progress:(void (^)(float fraction, unsigned long long bytesDownloaded))progress
+               completion:(void (^)(NSURL *videoURL, NSString *err))completion {
+    SABRRunDownload((uint64_t)videoItag, 0,
+        ^(float f, unsigned long long bytes, BOOL isAudio) { if (progress) dispatch_async(dispatch_get_main_queue(), ^{ progress(f, bytes); }); },
+        ^(NSURL *videoURL, NSURL *audioURL, NSString *err) { completion(videoURL, err); });
+}
 + (void)cancelCurrent {
-    dispatch_async(SABRQueue(), ^{ gSABRCancel = YES; });
+    dispatch_async(SABRQueue(), ^{ gSABRCancelGen++; });
 }
 @end
 
@@ -662,13 +800,7 @@ BOOL UYTSABRHasValidCapture(void) {
 BOOL UYTSABRHasValidCaptureForVideoID(NSString *videoID) {
     __block BOOL valid = NO;
     void (^evaluate)(void) = ^{
-        if (gCapURL == nil || gCapPlainBody.length == 0 || gCapExpire <= 0) return;
-        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-        if (gCapExpire < now + 60) return;
-        valid = YES;
-        if (videoID.length && gCapVideoID.length) {
-            if (![gCapVideoID isEqualToString:videoID]) valid = NO;
-        }
+        valid = SABRResolveCaptureSnapshot(videoID, NULL, NULL, NULL, NULL);
     };
     if (SABROnQueue()) {
         evaluate();
@@ -676,6 +808,99 @@ BOOL UYTSABRHasValidCaptureForVideoID(NSString *videoID) {
         dispatch_sync(SABRQueue(), evaluate);
     }
     return valid;
+}
+
+static void UYTSABRExportCleanMedia(NSURL *rawURL, BOOL isAudio, void (^completion)(NSURL *finalURL)) {
+    if (!rawURL) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+        return;
+    }
+    NSString *ext = isAudio ? @"m4a" : @"mp4";
+    NSString *cleanName = [NSString stringWithFormat:@"sabr_clean_%@.%@", [NSUUID UUID].UUIDString, ext];
+    NSURL *cleanURL = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:cleanName]];
+    [[NSFileManager defaultManager] removeItemAtURL:cleanURL error:nil];
+
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:rawURL options:nil];
+    NSString *preset = isAudio ? AVAssetExportPresetAppleM4A : AVAssetExportPresetPassthrough;
+    AVAssetExportSession *exporter = [[AVAssetExportSession alloc] initWithAsset:asset presetName:preset];
+    if (!exporter) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(rawURL); });
+        return;
+    }
+    exporter.outputURL = cleanURL;
+    exporter.outputFileType = isAudio ? AVFileTypeAppleM4A : AVFileTypeMPEG4;
+    exporter.shouldOptimizeForNetworkUse = YES;
+    [exporter exportAsynchronouslyWithCompletionHandler:^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        unsigned long long sz = [[fm attributesOfItemAtPath:cleanURL.path error:nil] fileSize];
+        if (exporter.status == AVAssetExportSessionStatusCompleted && sz > 0) {
+            [fm removeItemAtURL:rawURL error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(cleanURL); });
+        } else {
+            [fm removeItemAtURL:cleanURL error:nil];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(rawURL); });
+        }
+    }];
+}
+
+void UYTSABRDownloadLegForVideoID(NSString *videoID,
+                                  BOOL isAudioLeg,
+                                  int preferredItag,
+                                  void (^_Nullable progress)(double fractionComplete, unsigned long long bytesDownloaded),
+                                  void (^completion)(NSURL * _Nullable fileURL, NSString * _Nullable error)) {
+    dispatch_async(SABRQueue(), ^{
+        NSData *capBody = nil;
+        if (!SABRResolveCaptureSnapshot(videoID, NULL, &capBody, NULL, NULL) || !capBody.length) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(nil, @"No SABR capture available for video");
+            });
+            return;
+        }
+        int chosenItag = 0;
+        if (preferredItag > 0 && SABRResolveFormat(capBody, (uint64_t)preferredItag).found) {
+            chosenItag = preferredItag;
+        } else if (isAudioLeg) {
+            int audioCandidates[] = {140, 139, 141, 0};
+            for (int i = 0; audioCandidates[i] != 0; i++) {
+                if (SABRResolveFormat(capBody, (uint64_t)audioCandidates[i]).found) {
+                    chosenItag = audioCandidates[i];
+                    break;
+                }
+            }
+        } else {
+            int videoCandidates[] = {137, 136, 135, 134, 133, 160, 0};
+            for (int i = 0; videoCandidates[i] != 0; i++) {
+                if (SABRResolveFormat(capBody, (uint64_t)videoCandidates[i]).found) {
+                    chosenItag = videoCandidates[i];
+                    break;
+                }
+            }
+        }
+        if (chosenItag == 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(nil, isAudioLeg ? @"No compatible SABR audio itag" : @"No compatible SABR video itag");
+            });
+            return;
+        }
+        uint64_t vItag = isAudioLeg ? 0 : (uint64_t)chosenItag;
+        uint64_t aItag = isAudioLeg ? (uint64_t)chosenItag : 0;
+        SABRRunDownloadForVideo(videoID, vItag, aItag,
+            ^(float f, unsigned long long bytes, BOOL isAudio) {
+                if (progress) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ progress((double)f, bytes); });
+                }
+            },
+            ^(NSURL *videoURL, NSURL *audioURL, NSString *err) {
+                NSURL *rawURL = isAudioLeg ? audioURL : videoURL;
+                if (err || !rawURL) {
+                    if (completion) completion(nil, err ?: @"SABR leg download failed");
+                    return;
+                }
+                UYTSABRExportCleanMedia(rawURL, isAudioLeg, ^(NSURL *finalURL) {
+                    if (completion) completion(finalURL, finalURL ? nil : @"SABR export failed");
+                });
+            });
+    });
 }
 
 static NSMutableSet *gSABRInFlightVideoIDs;

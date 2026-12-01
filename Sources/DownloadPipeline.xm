@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #import "DownloadPipeline.h"
 #import "UYTFileSize.h"
+#import "UYTSABR.h"
 #import <UIKit/UIKit.h>
 
 @interface DownloadsManager : NSObject
@@ -21,6 +22,9 @@
 @property (nonatomic, strong) NSString *filePath;
 @property (nonatomic, strong) NSString *cachedPath;
 - (void)setRemoteURL:(NSURL *)url;
+- (void)createDownloadTask;
+- (void)resumeDownloadTask;
+- (void)updateProgress;
 @end
 
 static NSString * const UYTInnertubeURL = @"https://www.youtube.com/youtubei/v1/player?key=AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc";
@@ -987,6 +991,10 @@ static void UYTClearResolvedURLsForVideo(NSString *vid) {
 // AUDIO stream and the video leg to the muxed/video stream (otherwise the audio
 // file gets the whole video and -map 0:a:0 matches no streams).
 static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
+static void *UYTDownloadItemPreferredItagKey = &UYTDownloadItemPreferredItagKey;
+static void *UYTDownloadItemSABRActiveKey = &UYTDownloadItemSABRActiveKey;
+static void *UYTDownloadItemSABRDoneKey = &UYTDownloadItemSABRDoneKey;
+static void *UYTDownloadItemSABRFailedKey = &UYTDownloadItemSABRFailedKey;
 
 - (id)initWithVideoID:(id)videoID
              uYouItem:(id)uYouItem
@@ -1002,12 +1010,18 @@ static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
                        ? (NSString *)downloadID : [downloadID description] ?: @"";
         NSString *path = [filePath respondsToSelector:@selector(hasSuffix:)]
                        ? (NSString *)filePath : [filePath description] ?: @"";
-        if ([base rangeOfString:@"Video"].location != NSNotFound ||
-            [path rangeOfString:@"Video"].location != NSNotFound) {
-            audioLeg = NO;
-        } else if ([base rangeOfString:@"Audio"].location != NSNotFound ||
-                   [path rangeOfString:@"Audio"].location != NSNotFound) {
+        if ([base hasSuffix:@"_Audio"]) {
             audioLeg = YES;
+        } else if ([base hasSuffix:@"_Video"]) {
+            audioLeg = NO;
+        } else if ([base rangeOfString:@"Audio"].location != NSNotFound) {
+            audioLeg = YES;
+        } else if ([base rangeOfString:@"Video"].location != NSNotFound) {
+            audioLeg = NO;
+        } else if ([path rangeOfString:@"_Audio"].location != NSNotFound) {
+            audioLeg = YES;
+        } else if ([path rangeOfString:@"_Video"].location != NSNotFound) {
+            audioLeg = NO;
         }
 
         // uYouItem derives its own tmpAudioPath/cachedAudioPath (…_Audio.webm)
@@ -1020,9 +1034,16 @@ static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
 
         objc_setAssociatedObject(self, UYTDownloadItemAudioLegKey, @(audioLeg),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        UYTDebugInfo(@"[UYTPipeline] DownloadItem init vid=%@ downloadID=%@ file=%@ cached=%@ title=%@ leg=%@ audioMP4=%d",
+        NSURL *origURL = [url isKindOfClass:[NSURL class]] ? (NSURL *)url
+                       : ([url isKindOfClass:[NSString class]] ? [NSURL URLWithString:(NSString *)url] : nil);
+        int prefItag = [UYTURLItag(origURL) intValue];
+        if (prefItag > 0) {
+            objc_setAssociatedObject(self, UYTDownloadItemPreferredItagKey, @(prefItag),
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        UYTDebugInfo(@"[UYTPipeline] DownloadItem init vid=%@ downloadID=%@ file=%@ cached=%@ title=%@ leg=%@ prefItag=%d audioMP4=%d",
                      videoID, downloadID, filePath, cachedPath, [uYouItem valueForKey:@"title"],
-                     audioLeg ? @"AUDIO" : @"VIDEO", audioMP4);
+                     audioLeg ? @"AUDIO" : @"VIDEO", prefItag, audioMP4);
     } @catch (NSException *e) {
         UYTDebugInfo(@"[UYTPipeline] DownloadItem init vid=%@ (detail lookup failed: %@)", videoID, e.reason ?: e);
     }
@@ -1031,6 +1052,10 @@ static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
 }
 
 - (void)setRemoteURL:(NSURL *)url {
+    if (url.isFileURL) {
+        %orig(url);
+        return;
+    }
     NSString *vid = self.videoID ?: @"";
     if (!vid.length) {
         %orig;
@@ -1092,6 +1117,73 @@ static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
                      task ? @"started" : @"NO TASK",
                      [self valueForKey:@"status"], [self valueForKey:@"error"]);
     } @catch (NSException *e) {}
+}
+
+- (void)resumeDownloadTask {
+    NSString *vid = self.videoID ?: @"";
+    NSURL *remote = nil;
+    @try { remote = [self valueForKey:@"remoteURL"]; } @catch (NSException *e) {}
+    BOOL sabrDone = [objc_getAssociatedObject(self, UYTDownloadItemSABRDoneKey) boolValue];
+    BOOL sabrFailed = [objc_getAssociatedObject(self, UYTDownloadItemSABRFailedKey) boolValue];
+    BOOL sabrActive = [objc_getAssociatedObject(self, UYTDownloadItemSABRActiveKey) boolValue];
+
+    if (sabrActive) {
+        return;
+    }
+
+    if (!sabrDone && !sabrFailed && !remote.isFileURL && vid.length && UYTSABRHasValidCaptureForVideoID(vid)) {
+        NSNumber *leg = objc_getAssociatedObject(self, UYTDownloadItemAudioLegKey);
+        BOOL isAudioLeg = ([leg isKindOfClass:[NSNumber class]] && leg.boolValue) || UYTIsAudioOnly(vid);
+        int prefItag = [objc_getAssociatedObject(self, UYTDownloadItemPreferredItagKey) intValue];
+
+        objc_setAssociatedObject(self, UYTDownloadItemSABRActiveKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        @try {
+            NSURLSessionTask *existingTask = [self valueForKey:@"downloadTask"];
+            if ([existingTask respondsToSelector:@selector(cancel)]) {
+                [existingTask cancel];
+            }
+        } @catch (NSException *e) {}
+
+        UYTDebugInfo(@"[UYTPipeline] SABR intercept vid=%@ leg=%@ prefItag=%d",
+                     vid, isAudioLeg ? @"AUDIO" : @"VIDEO", prefItag);
+
+        DownloadItem *strongItem = self;
+        UYTSABRDownloadLegForVideoID(vid, isAudioLeg, prefItag,
+            ^(double fractionComplete, unsigned long long bytesDownloaded) {
+                @try {
+                    double clamped = fractionComplete < 0.0 ? 0.0 : (fractionComplete > 0.99 ? 0.99 : fractionComplete);
+                    [strongItem setValue:@(clamped) forKey:@"progress"];
+                    [strongItem setValue:@(bytesDownloaded) forKey:@"downloadedSize"];
+                    if (clamped > 0.01) {
+                        unsigned long long estTotal = (unsigned long long)((double)bytesDownloaded / clamped);
+                        [strongItem setValue:@(estTotal) forKey:@"totalSize"];
+                    }
+                    if ([strongItem respondsToSelector:@selector(updateProgress)]) {
+                        [strongItem updateProgress];
+                    }
+                } @catch (NSException *e) {}
+            },
+            ^(NSURL *fileURL, NSString *err) {
+                objc_setAssociatedObject(strongItem, UYTDownloadItemSABRActiveKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (fileURL && !err) {
+                    UYTDebugInfo(@"[UYTPipeline] SABR leg ready vid=%@ leg=%@ -> %@",
+                                 vid, isAudioLeg ? @"AUDIO" : @"VIDEO", fileURL.path);
+                    objc_setAssociatedObject(strongItem, UYTDownloadItemSABRDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    [strongItem setRemoteURL:fileURL];
+                    [strongItem createDownloadTask];
+                    [strongItem resumeDownloadTask];
+                } else {
+                    UYTDebugErr(@"[UYTPipeline] SABR leg failed vid=%@ leg=%@: %@ (falling back to HTTP)",
+                                vid, isAudioLeg ? @"AUDIO" : @"VIDEO", err ?: @"unknown");
+                    objc_setAssociatedObject(strongItem, UYTDownloadItemSABRFailedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    [strongItem createDownloadTask];
+                    [strongItem resumeDownloadTask];
+                }
+            });
+        return;
+    }
+
+    %orig;
 }
 
 static void *UYTProgressLogKey = &UYTProgressLogKey;

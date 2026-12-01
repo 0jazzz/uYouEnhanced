@@ -12,6 +12,10 @@ NS_ASSUME_NONNULL_BEGIN
                  progress:(void (^)(float fraction, unsigned long long bytesDownloaded))progress
                completion:(void (^)(NSURL * _Nullable audioURL, NSString * _Nullable err))completion;
 
++ (void)downloadVideoItag:(int)videoItag
+                 progress:(void (^)(float fraction, unsigned long long bytesDownloaded))progress
+               completion:(void (^)(NSURL * _Nullable videoURL, NSString * _Nullable err))completion;
+
 + (void)cancelCurrent;
 @end
 
@@ -20,6 +24,12 @@ BOOL UYTSABRHasValidCapture(void);
 BOOL UYTSABRHasValidCaptureForVideoID(NSString * _Nullable videoID);
 
 BOOL UYTSABRIsDownloadActive(NSString * _Nullable videoID);
+
+void UYTSABRDownloadLegForVideoID(NSString *videoID,
+                                  BOOL isAudioLeg,
+                                  int preferredItag,
+                                  void (^_Nullable progress)(double fractionComplete, unsigned long long bytesDownloaded),
+                                  void (^completion)(NSURL * _Nullable fileURL, NSString * _Nullable error));
 
 void UYTSABRFallbackDownloadForVideoID(NSString *videoID,
                                       NSString * _Nullable title,

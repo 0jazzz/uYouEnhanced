@@ -248,6 +248,17 @@ static YTMainAppControlsOverlayView *UYTCurrentControlsOverlay(void) {
     return nil;
 }
 
+static NSString *UYEPrintableBytes(NSData *data) {
+    if (!data.length) return nil;
+    const unsigned char *bytes = (const unsigned char *)data.bytes;
+    NSMutableString *result = [NSMutableString stringWithCapacity:data.length];
+    for (NSUInteger i = 0; i < data.length; i++) {
+        unsigned char b = bytes[i];
+        [result appendFormat:@"%c", (b >= 0x20 && b < 0x7F) ? b : ' '];
+    }
+    return result;
+}
+
 static BOOL UYEContainsOnTheGoMarker(NSString *text) {
     if (!text.length) return NO;
     return [text rangeOfString:@"menu_item_listen_first" options:NSCaseInsensitiveSearch].location != NSNotFound ||
@@ -307,17 +318,6 @@ static NSMutableArray *UYEFilteredMenuRenderers(NSArray *renderers) {
         }
     }
     return filtered;
-}
-
-static NSString *UYEPrintableBytes(NSData *data) {
-    if (!data.length) return nil;
-    const unsigned char *bytes = (const unsigned char *)data.bytes;
-    NSMutableString *result = [NSMutableString stringWithCapacity:data.length];
-    for (NSUInteger i = 0; i < data.length; i++) {
-        unsigned char b = bytes[i];
-        [result appendFormat:@"%c", (b >= 0x20 && b < 0x7F) ? b : ' '];
-    }
-    return result;
 }
 
 static BOOL UYEIsOnTheGoElement(id element) {

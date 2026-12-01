@@ -1277,17 +1277,22 @@ static void UYUApplyUYouPivotItem(id bar, id renderer) {
 %end
 %end
 
+@interface YTPivotBarViewController : UIViewController
+@end
+
 %group gUYouPivotBarSelection
 %hook YTPivotBarViewController
 - (void)didTapItemWithIconOnlyItemRenderer:(id)renderer badgeNavigationCommand:(id)badgeCommand interactionLoggingClientData:(id)clientData {
-    if (UYUIsUYouIdentifier(UYUPivotToken(renderer, 0)) && [self respondsToSelector:@selector(adduYouVC)]) {
-        ((void (*)(id, SEL))objc_msgSend)(self, @selector(adduYouVC));
+    id obj = (id)self;
+    if (UYUIsUYouIdentifier(UYUPivotToken(renderer, 0)) && [obj respondsToSelector:@selector(adduYouVC)]) {
+        ((void (*)(id, SEL))objc_msgSend)(obj, @selector(adduYouVC));
     }
     %orig;
 }
 - (void)selectItemWithPivotBarItem:(id)item {
-    if (UYUIsUYouIdentifier(UYUPivotToken(item, 0)) && [self respondsToSelector:@selector(adduYouVC)]) {
-        ((void (*)(id, SEL))objc_msgSend)(self, @selector(adduYouVC));
+    id obj = (id)self;
+    if (UYUIsUYouIdentifier(UYUPivotToken(item, 0)) && [obj respondsToSelector:@selector(adduYouVC)]) {
+        ((void (*)(id, SEL))objc_msgSend)(obj, @selector(adduYouVC));
     }
     %orig;
 }

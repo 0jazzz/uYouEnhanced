@@ -1,6 +1,11 @@
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <unistd.h>
+#import <fcntl.h>
 #import "DownloadPipeline.h"
 #import "UYTFileSize.h"
 #import "UYTSABR.h"
@@ -990,6 +995,143 @@ static void UYTClearResolvedURLsForVideo(NSString *vid) {
 // Record which leg this item is so setRemoteURL: routes the audio leg to the
 // AUDIO stream and the video leg to the muxed/video stream (otherwise the audio
 // file gets the whole video and -map 0:a:0 matches no streams).
+static BOOL UYTWriteAll(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, p + sent, len - sent);
+        if (n <= 0) return NO;
+        sent += (size_t)n;
+    }
+    return YES;
+}
+
+// Serve a local file over an ephemeral 127.0.0.1 HTTP socket so uYou's
+// NSURLSessionDownloadTask (which rejects file:// with -1002) can download
+// it natively and trigger uYou's built-in completion/metadata/merge pipeline.
+static NSURL *UYTServeLocalFileOverLoopback(NSURL *fileURL) {
+    if (!fileURL.isFileURL || !fileURL.path.length) return nil;
+    NSString *filePath = [fileURL.path copy];
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:filePath error:nil];
+    unsigned long long fileSize = [attrs fileSize];
+    if (fileSize == 0) return nil;
+
+    int listenFD = socket(AF_INET, SOCK_STREAM, 0);
+    if (listenFD < 0) return nil;
+
+    int one = 1;
+    setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct timeval tv;
+    tv.tv_sec = 60;
+    tv.tv_usec = 0;
+    setsockopt(listenFD, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+
+    if (bind(listenFD, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(listenFD, 4) != 0) {
+        close(listenFD);
+        return nil;
+    }
+
+    socklen_t addrLen = sizeof(addr);
+    if (getsockname(listenFD, (struct sockaddr *)&addr, &addrLen) != 0) {
+        close(listenFD);
+        return nil;
+    }
+    uint16_t port = ntohs(addr.sin_port);
+    NSString *name = filePath.lastPathComponent.length ? filePath.lastPathComponent : @"media.mp4";
+    NSString *ext = name.pathExtension.lowercaseString;
+    NSString *mime = [ext isEqualToString:@"m4a"] ? @"audio/mp4" : @"video/mp4";
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        BOOL servedGET = NO;
+        for (int attempt = 0; attempt < 4 && !servedGET; attempt++) {
+            int clientFD = accept(listenFD, NULL, NULL);
+            if (clientFD < 0) break;
+
+            int nosig = 1;
+            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+            struct timeval ctv = {30, 0};
+            setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
+            setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &ctv, sizeof(ctv));
+
+            char reqBuf[4096];
+            ssize_t rlen = recv(clientFD, reqBuf, sizeof(reqBuf) - 1, 0);
+            if (rlen <= 0) {
+                close(clientFD);
+                continue;
+            }
+            reqBuf[rlen] = '\0';
+            BOOL isHEAD = (strncmp(reqBuf, "HEAD ", 5) == 0);
+
+            unsigned long long start = 0;
+            unsigned long long end = fileSize - 1;
+            BOOL isPartial = NO;
+            char *rangeHdr = strcasestr(reqBuf, "Range: bytes=");
+            if (rangeHdr) {
+                rangeHdr += strlen("Range: bytes=");
+                unsigned long long rs = 0, re = 0;
+                if (sscanf(rangeHdr, "%llu-%llu", &rs, &re) == 2 && rs <= re && re < fileSize) {
+                    start = rs; end = re; isPartial = YES;
+                } else if (sscanf(rangeHdr, "%llu-", &rs) == 1 && rs < fileSize) {
+                    start = rs; end = fileSize - 1; isPartial = YES;
+                }
+            }
+            unsigned long long sendLen = (end - start) + 1;
+
+            NSString *hdr = isPartial
+                ? [NSString stringWithFormat:
+                   @"HTTP/1.1 206 Partial Content\r\n"
+                    "Content-Type: %@\r\n"
+                    "Accept-Ranges: bytes\r\n"
+                    "Content-Range: bytes %llu-%llu/%llu\r\n"
+                    "Content-Length: %llu\r\n"
+                    "Connection: close\r\n\r\n",
+                   mime, start, end, fileSize, sendLen]
+                : [NSString stringWithFormat:
+                   @"HTTP/1.1 200 OK\r\n"
+                    "Content-Type: %@\r\n"
+                    "Accept-Ranges: bytes\r\n"
+                    "Content-Length: %llu\r\n"
+                    "Connection: close\r\n\r\n",
+                   mime, sendLen];
+
+            NSData *hdrData = [hdr dataUsingEncoding:NSUTF8StringEncoding];
+            BOOL ok = UYTWriteAll(clientFD, hdrData.bytes, hdrData.length);
+            if (ok && !isHEAD) {
+                int ffd = open(filePath.fileSystemRepresentation, O_RDONLY);
+                if (ffd >= 0) {
+                    if (start > 0) lseek(ffd, (off_t)start, SEEK_SET);
+                    uint8_t chunk[65536];
+                    unsigned long long remaining = sendLen;
+                    while (remaining > 0 && ok) {
+                        size_t toRead = remaining < sizeof(chunk) ? (size_t)remaining : sizeof(chunk);
+                        ssize_t nr = read(ffd, chunk, toRead);
+                        if (nr <= 0) { ok = NO; break; }
+                        ok = UYTWriteAll(clientFD, chunk, (size_t)nr);
+                        remaining -= (unsigned long long)nr;
+                    }
+                    close(ffd);
+                    if (ok && remaining == 0) servedGET = YES;
+                }
+            }
+            close(clientFD);
+        }
+        close(listenFD);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+            [[NSFileManager defaultManager] removeItemAtPath:filePath error:nil];
+        });
+    });
+
+    NSString *encodedName = [name stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]] ?: @"media.mp4";
+    return [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/%@", (unsigned)port, encodedName]];
+}
+
 static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
 static void *UYTDownloadItemPreferredItagKey = &UYTDownloadItemPreferredItagKey;
 static void *UYTDownloadItemSABRActiveKey = &UYTDownloadItemSABRActiveKey;
@@ -1052,7 +1194,7 @@ static void *UYTDownloadItemSABRFailedKey = &UYTDownloadItemSABRFailedKey;
 }
 
 - (void)setRemoteURL:(NSURL *)url {
-    if (url.isFileURL) {
+    if (url.isFileURL || [url.host isEqualToString:@"127.0.0.1"]) {
         %orig(url);
         return;
     }
@@ -1131,7 +1273,7 @@ static void *UYTDownloadItemSABRFailedKey = &UYTDownloadItemSABRFailedKey;
         return;
     }
 
-    if (!sabrDone && !sabrFailed && !remote.isFileURL && vid.length && UYTSABRHasValidCaptureForVideoID(vid)) {
+    if (!sabrDone && !sabrFailed && !remote.isFileURL && ![remote.host isEqualToString:@"127.0.0.1"] && vid.length && UYTSABRHasValidCaptureForVideoID(vid)) {
         NSNumber *leg = objc_getAssociatedObject(self, UYTDownloadItemAudioLegKey);
         BOOL isAudioLeg = ([leg isKindOfClass:[NSNumber class]] && leg.boolValue) || UYTIsAudioOnly(vid);
         int prefItag = [objc_getAssociatedObject(self, UYTDownloadItemPreferredItagKey) intValue];
@@ -1166,12 +1308,20 @@ static void *UYTDownloadItemSABRFailedKey = &UYTDownloadItemSABRFailedKey;
             ^(NSURL *fileURL, NSString *err) {
                 objc_setAssociatedObject(strongItem, UYTDownloadItemSABRActiveKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 if (fileURL && !err) {
-                    UYTDebugInfo(@"[UYTPipeline] SABR leg ready vid=%@ leg=%@ -> %@",
-                                 vid, isAudioLeg ? @"AUDIO" : @"VIDEO", fileURL.path);
-                    objc_setAssociatedObject(strongItem, UYTDownloadItemSABRDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    [strongItem setRemoteURL:fileURL];
-                    [strongItem createDownloadTask];
-                    [strongItem resumeDownloadTask];
+                    NSURL *loopbackURL = UYTServeLocalFileOverLoopback(fileURL);
+                    if (loopbackURL) {
+                        UYTDebugInfo(@"[UYTPipeline] SABR leg ready vid=%@ leg=%@ -> %@",
+                                     vid, isAudioLeg ? @"AUDIO" : @"VIDEO", loopbackURL.absoluteString);
+                        objc_setAssociatedObject(strongItem, UYTDownloadItemSABRDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        [strongItem setRemoteURL:loopbackURL];
+                        [strongItem createDownloadTask];
+                        [strongItem resumeDownloadTask];
+                    } else {
+                        UYTDebugErr(@"[UYTPipeline] Loopback server failed for %@", fileURL.path);
+                        objc_setAssociatedObject(strongItem, UYTDownloadItemSABRFailedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        [strongItem createDownloadTask];
+                        [strongItem resumeDownloadTask];
+                    }
                 } else {
                     UYTDebugErr(@"[UYTPipeline] SABR leg failed vid=%@ leg=%@: %@ (falling back to HTTP)",
                                 vid, isAudioLeg ? @"AUDIO" : @"VIDEO", err ?: @"unknown");

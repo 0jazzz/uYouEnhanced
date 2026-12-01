@@ -6,6 +6,7 @@
 #import <dlfcn.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <rootless.h>
 #import <substrate.h>
 #import <sys/utsname.h>
@@ -184,6 +185,8 @@ static NSString *const kFixCasting = @"fixCasting_enabled";
 static NSString *const kNewSettingsUI = @"newSettingsUI_enabled";
 static NSString *const kFlex = @"flex_enabled";
 static NSString *const kGoogleSigninFix = @"googleSigninFix_enabled";
+static NSString *const kPlaylistFABShowOnScrollUp = @"playlistFABShowOnScrollUp_enabled";
+static NSString *const kHideOnTheGoOption = @"hideOnTheGoOption_enabled";
 
 // The settings toggle writes kHideSuggestedVideo, while older hooks/migrations
 // used noSuggestedVideo_enabled. Accept both so existing configs keep working.

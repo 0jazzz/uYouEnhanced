@@ -467,6 +467,8 @@ NSString *cacheDescription = [NSString stringWithFormat:@"%@", GetCacheSize()];
     SWITCH(LOC(@"DISABLE_DOUBLE_TAP_TO_SKIP_CHAPTER"), LOC(@"DISABLE_DOUBLE_TAP_TO_SKIP_CHAPTER_DESC"), kDisableChapterSkip);
     SWITCH(LOC(@"ALWAYS_USE_REMAINING_TIME"), LOC(@"ALWAYS_USE_REMAINING_TIME_DESC"), kAlwaysShowRemainingTime);
     SWITCH(LOC(@"DISABLE_TOGGLE_TIME_REMAINING"), LOC(@"DISABLE_TOGGLE_TIME_REMAINING_DESC"), kDisableRemainingTime);
+    SWITCH(@"Show Playlist Button on Scroll Up", @"Reveals the collapsed circular playlist button immediately when scrolling up slightly instead of waiting on an idle timer, matching the bottom dock.", kPlaylistFABShowOnScrollUp);
+    SWITCH(@"Hide 'On-the-go' (Premium)", @"Hides the On-the-go (Premium) upsell option from the video player settings menu.", kHideOnTheGoOption);
 
     # pragma mark - Video controls overlay options
     SECTION_HEADER(LOC(@"VIDEO_CONTROLS_OVERLAY_OPTIONS"));

@@ -248,8 +248,60 @@ static YTMainAppControlsOverlayView *UYTCurrentControlsOverlay(void) {
     return nil;
 }
 
+static BOOL UYEContainsOnTheGoMarker(NSString *text) {
+    if (!text.length) return NO;
+    return [text rangeOfString:@"on-the-go" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+           [text rangeOfString:@"on_the_go" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+           [text rangeOfString:@"onthegocontrols" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+           [text rangeOfString:@"onthego_menu_item" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+static NSString *UYEPrintableBytes(NSData *data) {
+    if (!data.length) return nil;
+    const unsigned char *bytes = (const unsigned char *)data.bytes;
+    NSMutableString *result = [NSMutableString stringWithCapacity:data.length];
+    for (NSUInteger i = 0; i < data.length; i++) {
+        unsigned char b = bytes[i];
+        [result appendFormat:@"%c", (b >= 0x20 && b < 0x7F) ? b : ' '];
+    }
+    return result;
+}
+
+static BOOL UYEIsOnTheGoElement(id element) {
+    if (!element) return NO;
+    if (UYEContainsOnTheGoMarker([element description])) return YES;
+    if ([element respondsToSelector:@selector(data)]) {
+        NSData *raw = [element data];
+        if (UYEContainsOnTheGoMarker(UYEPrintableBytes(raw))) return YES;
+    }
+    if ([element respondsToSelector:@selector(properties)]) {
+        id props = [element properties];
+        if (UYEContainsOnTheGoMarker([props description])) return YES;
+        if ([props respondsToSelector:@selector(data)] &&
+            UYEContainsOnTheGoMarker(UYEPrintableBytes([props data]))) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 %hook YTElementsDefaultSheetController
 + (void)showSheetController:(id)arg1 showCommand:(id)arg2 commandContext:(id)arg3 handler:(id)arg4 {
+    if (IS_ENABLED(kHideOnTheGoOption) && [arg2 isKindOfClass:%c(ELMPBShowActionSheetCommand)]) {
+        ELMPBShowActionSheetCommand *showCommand = (ELMPBShowActionSheetCommand *)arg2;
+        NSMutableArray *options = [showCommand listOptionArray];
+        if ([options isKindOfClass:[NSMutableArray class]] && options.count > 0) {
+            NSMutableIndexSet *toRemove = [NSMutableIndexSet indexSet];
+            [options enumerateObjectsUsingBlock:^(id elem, NSUInteger idx, BOOL *stop) {
+                if (UYEIsOnTheGoElement(elem)) {
+                    [toRemove addIndex:idx];
+                }
+            }];
+            if (toRemove.count > 0) {
+                [options removeObjectsAtIndexes:toRemove];
+            }
+        }
+    }
     if (IS_ENABLED(kReplaceYTDownloadWithuYou) && [arg2 isKindOfClass:%c(ELMPBShowActionSheetCommand)]) {
         ELMPBShowActionSheetCommand *showCommand = (ELMPBShowActionSheetCommand *)arg2;
         NSArray *listOptions = [showCommand listOptionArray];
@@ -679,6 +731,13 @@ static YTMainAppControlsOverlayView *UYTCurrentControlsOverlay(void) {
         return NO;
     }
 
+    return %orig;
+}
+
+- (BOOL)iosEnableOnTheGoController {
+    if (IS_ENABLED(kHideOnTheGoOption)) {
+        return NO;
+    }
     return %orig;
 }
 
@@ -1984,6 +2043,9 @@ static NSMutableArray <YTIItemSectionRenderer *> *filteredShortsArray(NSArray <Y
     if (IS_ENABLED(kHidePlayNextInQueue) && renderer.icon.iconType == YT_QUEUE_PLAY_NEXT) {
         return NO;
     }
+    if (IS_ENABLED(kHideOnTheGoOption) && UYEContainsOnTheGoMarker([renderer description])) {
+        return NO;
+    }
     return %orig;
 }
 %end
@@ -1991,6 +2053,9 @@ static NSMutableArray <YTIItemSectionRenderer *> *filteredShortsArray(NSArray <Y
 %hook YTMenuItemVisibilityHandlerImpl
 - (BOOL)shouldShowServiceItemRenderer:(YTIMenuConditionalServiceItemRenderer *)renderer {
     if (IS_ENABLED(kHidePlayNextInQueue) && renderer.icon.iconType == YT_QUEUE_PLAY_NEXT) {
+        return NO;
+    }
+    if (IS_ENABLED(kHideOnTheGoOption) && UYEContainsOnTheGoMarker([renderer description])) {
         return NO;
     }
     return %orig;
@@ -2120,8 +2185,65 @@ static NSMutableArray <YTIItemSectionRenderer *> *filteredShortsArray(NSArray <Y
 %end
 %end
 
+@interface YTPlaylistMiniBarView : UIView
+- (BOOL)isAlwaysShrunkFABEnabled;
+- (void)performShrunkFABScrollOffAnimated:(BOOL)animated;
+- (void)performShrunkFABScrollOnAnimated:(BOOL)animated;
+- (void)notifyDidScrollWithYOffset:(double)yOffset;
+- (void)scheduleFABScrollReturnTimerIfNeeded;
+@end
+
+%group gPlaylistFABScrollUp
+%hook YTPlaylistMiniBarView
+- (void)notifyDidScrollWithYOffset:(double)yOffset {
+    if (IS_ENABLED(kPlaylistFABShowOnScrollUp) && [self isAlwaysShrunkFABEnabled]) {
+        id timer = nil;
+        @try { timer = [self valueForKey:@"_FABScrollReturnTimer"]; } @catch (NSException *e) {}
+        if ([timer respondsToSelector:@selector(cancel)]) {
+            ((void (*)(id, SEL))objc_msgSend)(timer, @selector(cancel));
+        } else if ([timer respondsToSelector:@selector(invalidate)]) {
+            ((void (*)(id, SEL))objc_msgSend)(timer, @selector(invalidate));
+        }
+        @try { [self setValue:nil forKey:@"_FABScrollReturnTimer"]; } @catch (NSException *e) {}
+
+        if (yOffset > 0.5) {
+            [self performShrunkFABScrollOffAnimated:YES];
+        } else if (yOffset < -0.5) {
+            [self performShrunkFABScrollOnAnimated:YES];
+        }
+        return;
+    }
+    %orig;
+}
+- (void)scheduleFABScrollReturnTimerIfNeeded {
+    if (IS_ENABLED(kPlaylistFABShowOnScrollUp) && [self isAlwaysShrunkFABEnabled]) {
+        return;
+    }
+    %orig;
+}
+%end
+%end
+
+%group gHideOnTheGoColdConfig
+%hook YTColdConfigWatchUiClientGlobalConfigImpl
+- (BOOL)iosEnableOnTheGoController {
+    if (IS_ENABLED(kHideOnTheGoOption)) {
+        return NO;
+    }
+    return %orig;
+}
+%end
+%end
+
 #pragma mark - [4] Constructor
 %ctor {
+    NSUserDefaults *earlyDefaults = [NSUserDefaults standardUserDefaults];
+    if ([earlyDefaults objectForKey:kPlaylistFABShowOnScrollUp] == nil) {
+        [earlyDefaults setBool:YES forKey:kPlaylistFABShowOnScrollUp];
+    }
+    if ([earlyDefaults objectForKey:kHideOnTheGoOption] == nil) {
+        [earlyDefaults setBool:YES forKey:kHideOnTheGoOption];
+    }
 
 // Load uYou first so its functions are available for hooks.
 // dlopen([[NSString stringWithFormat:@"%@/Frameworks/uYou.dylib", [[NSBundle mainBundle] bundlePath]] UTF8String], RTLD_LAZY);
@@ -2256,6 +2378,19 @@ static NSMutableArray <YTIItemSectionRenderer *> *filteredShortsArray(NSArray <Y
     }
     if (IS_ENABLED(kDisableResumeToShorts)) {
         %init(gDisableResumeToShorts);
+    }
+    Class playlistMiniBarClass = %c(YTPlaylistMiniBarView);
+    if (playlistMiniBarClass &&
+        [playlistMiniBarClass instancesRespondToSelector:@selector(notifyDidScrollWithYOffset:)] &&
+        [playlistMiniBarClass instancesRespondToSelector:@selector(isAlwaysShrunkFABEnabled)] &&
+        [playlistMiniBarClass instancesRespondToSelector:@selector(performShrunkFABScrollOffAnimated:)] &&
+        [playlistMiniBarClass instancesRespondToSelector:@selector(performShrunkFABScrollOnAnimated:)]) {
+        %init(gPlaylistFABScrollUp);
+    }
+    Class watchUiColdConfigClass = %c(YTColdConfigWatchUiClientGlobalConfigImpl);
+    if (watchUiColdConfigClass &&
+        [watchUiColdConfigClass instancesRespondToSelector:@selector(iosEnableOnTheGoController)]) {
+        %init(gHideOnTheGoColdConfig);
     }
 
 // Change the default value of some options

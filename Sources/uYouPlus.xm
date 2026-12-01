@@ -250,10 +250,63 @@ static YTMainAppControlsOverlayView *UYTCurrentControlsOverlay(void) {
 
 static BOOL UYEContainsOnTheGoMarker(NSString *text) {
     if (!text.length) return NO;
-    return [text rangeOfString:@"on-the-go" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+    return [text rangeOfString:@"menu_item_listen_first" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+           [text rangeOfString:@"listen_first" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+           [text rangeOfString:@"on-the-go" options:NSCaseInsensitiveSearch].location != NSNotFound ||
            [text rangeOfString:@"on_the_go" options:NSCaseInsensitiveSearch].location != NSNotFound ||
            [text rangeOfString:@"onthegocontrols" options:NSCaseInsensitiveSearch].location != NSNotFound ||
            [text rangeOfString:@"onthego_menu_item" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+static BOOL UYEIsListenFirstMenuRenderer(id renderer) {
+    if (!renderer) return NO;
+    if (UYEContainsOnTheGoMarker([renderer description])) return YES;
+    SEL elemSel = NSSelectorFromString(@"elementRenderer");
+    if ([renderer respondsToSelector:elemSel]) {
+        id elemRenderer = ((id (*)(id, SEL))objc_msgSend)(renderer, elemSel);
+        if (elemRenderer) {
+            if (UYEContainsOnTheGoMarker([elemRenderer description])) return YES;
+            if ([elemRenderer respondsToSelector:@selector(elementData)]) {
+                NSData *ed = [elemRenderer elementData];
+                if (UYEContainsOnTheGoMarker(UYEPrintableBytes(ed))) return YES;
+            }
+            SEL compatSel = NSSelectorFromString(@"compatibilityOptions");
+            if ([elemRenderer respondsToSelector:compatSel]) {
+                id compat = ((id (*)(id, SEL))objc_msgSend)(elemRenderer, compatSel);
+                if (compat) {
+                    if (UYEContainsOnTheGoMarker([compat description])) return YES;
+                    if ([compat respondsToSelector:@selector(data)] &&
+                        UYEContainsOnTheGoMarker(UYEPrintableBytes([compat data]))) {
+                        return YES;
+                    }
+                    if ([compat respondsToSelector:@selector(messageForFieldNumber:)]) {
+                        id ext = [compat messageForFieldNumber:396644439];
+                        SEL idSel = NSSelectorFromString(@"menuItemIdentifier");
+                        if (ext && [ext respondsToSelector:idSel]) {
+                            NSString *menuId = ((id (*)(id, SEL))objc_msgSend)(ext, idSel);
+                            if ([menuId isKindOfClass:[NSString class]] && UYEContainsOnTheGoMarker(menuId)) {
+                                return YES;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return NO;
+}
+
+static NSMutableArray *UYEFilteredMenuRenderers(NSArray *renderers) {
+    if (!IS_ENABLED(kHideOnTheGoOption) || ![renderers isKindOfClass:[NSArray class]] || renderers.count == 0) {
+        return [renderers isKindOfClass:[NSMutableArray class]] ? (NSMutableArray *)renderers : [renderers mutableCopy];
+    }
+    NSMutableArray *filtered = [NSMutableArray arrayWithCapacity:renderers.count];
+    for (id item in renderers) {
+        if (!UYEIsListenFirstMenuRenderer(item)) {
+            [filtered addObject:item];
+        }
+    }
+    return filtered;
 }
 
 static NSString *UYEPrintableBytes(NSData *data) {
@@ -2235,6 +2288,28 @@ static NSMutableArray <YTIItemSectionRenderer *> *filteredShortsArray(NSArray <Y
 %end
 %end
 
+%group gHideListenFirstColdConfig
+%hook YTColdConfigWatchPlayerClientGlobalConfigImpl
+- (BOOL)disableClientListenFirstMenuItem {
+    if (IS_ENABLED(kHideOnTheGoOption)) {
+        return YES;
+    }
+    return %orig;
+}
+%end
+%end
+
+%group gHideListenFirstMenuController
+%hook YTMenuController
+- (NSMutableArray *)actionsForRenderers:(NSMutableArray *)renderers fromView:(UIView *)fromView entry:(id)entry shouldLogItems:(BOOL)shouldLogItems firstResponder:(id)firstResponder {
+    return %orig(UYEFilteredMenuRenderers(renderers), fromView, entry, shouldLogItems, firstResponder);
+}
+- (NSMutableArray *)actionsForRenderers:(NSMutableArray *)renderers fromView:(UIView *)fromView entry:(id)entry firstResponder:(id)firstResponder {
+    return %orig(UYEFilteredMenuRenderers(renderers), fromView, entry, firstResponder);
+}
+%end
+%end
+
 #pragma mark - [4] Constructor
 %ctor {
     NSUserDefaults *earlyDefaults = [NSUserDefaults standardUserDefaults];
@@ -2391,6 +2466,16 @@ static NSMutableArray <YTIItemSectionRenderer *> *filteredShortsArray(NSArray <Y
     if (watchUiColdConfigClass &&
         [watchUiColdConfigClass instancesRespondToSelector:@selector(iosEnableOnTheGoController)]) {
         %init(gHideOnTheGoColdConfig);
+    }
+    Class watchPlayerColdConfigClass = %c(YTColdConfigWatchPlayerClientGlobalConfigImpl);
+    if (watchPlayerColdConfigClass &&
+        [watchPlayerColdConfigClass instancesRespondToSelector:@selector(disableClientListenFirstMenuItem)]) {
+        %init(gHideListenFirstColdConfig);
+    }
+    Class menuControllerClass = %c(YTMenuController);
+    if (menuControllerClass &&
+        [menuControllerClass instancesRespondToSelector:@selector(actionsForRenderers:fromView:entry:shouldLogItems:firstResponder:)]) {
+        %init(gHideListenFirstMenuController);
     }
 
 // Change the default value of some options

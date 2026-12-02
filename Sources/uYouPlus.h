@@ -187,6 +187,7 @@ static NSString *const kFlex = @"flex_enabled";
 static NSString *const kGoogleSigninFix = @"googleSigninFix_enabled";
 static NSString *const kPlaylistFABShowOnScrollUp = @"playlistFABShowOnScrollUp_enabled";
 static NSString *const kHideOnTheGoOption = @"hideOnTheGoOption_enabled";
+static NSString *const kPauseShortsOnLock = @"pauseShortsOnLock_enabled";
 
 // The settings toggle writes kHideSuggestedVideo, while older hooks/migrations
 // used noSuggestedVideo_enabled. Accept both so existing configs keep working.

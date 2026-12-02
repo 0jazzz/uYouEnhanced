@@ -1,5 +1,6 @@
 #import "uYouPlus.h"
 #import "UYTLog.h"
+#import <notify.h>
 #import "uYouPlusPatches.h"
 
 #pragma mark - Localization Bundle
@@ -1658,20 +1659,92 @@ static BOOL YouSliderIsEnabled(void) {
 
 %group gSection12
 
+// Pause Shorts on screen lock / app background (while preserving background playback for regular videos)
+static NSHashTable *UYEVisibleShortsControllers(void) {
+    static NSHashTable *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = [NSHashTable weakObjectsHashTable];
+    });
+    return table;
+}
+
+static void UYETrackShortsVC(id vc, BOOL visible) {
+    if (!vc) return;
+    if (visible) {
+        [UYEVisibleShortsControllers() addObject:vc];
+    } else {
+        [UYEVisibleShortsControllers() removeObject:vc];
+    }
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+static void UYEPausePlayerObject(id obj, NSMutableSet *visited) {
+    if (!obj || [visited containsObject:obj]) return;
+    [visited addObject:obj];
+    @try {
+        if ([obj respondsToSelector:@selector(pause)]) {
+            [obj performSelector:@selector(pause)];
+        } else if ([obj respondsToSelector:@selector(pausePlayback)]) {
+            [obj performSelector:@selector(pausePlayback)];
+        }
+    } @catch (NSException *e) {}
+    @try {
+        if ([obj respondsToSelector:@selector(playbackController)]) {
+            id pc = [obj performSelector:@selector(playbackController)];
+            if (pc && [pc respondsToSelector:@selector(pause)]) {
+                [pc performSelector:@selector(pause)];
+            }
+        }
+    } @catch (NSException *e) {}
+    @try {
+        if ([obj respondsToSelector:@selector(playerViewController)]) {
+            UYEPausePlayerObject([obj performSelector:@selector(playerViewController)], visited);
+        }
+    } @catch (NSException *e) {}
+    if ([obj isKindOfClass:[UIViewController class]]) {
+        for (UIViewController *child in [(UIViewController *)obj childViewControllers]) {
+            UYEPausePlayerObject(child, visited);
+        }
+    }
+}
+#pragma clang diagnostic pop
+
+static void UYEPauseVisibleShortsIfNeeded(void) {
+    if (!IS_ENABLED(kPauseShortsOnLock)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSArray *vcs = [UYEVisibleShortsControllers() allObjects];
+        if (!vcs.count) return;
+        NSMutableSet *visited = [NSMutableSet set];
+        for (id vc in vcs) {
+            if ([vc isKindOfClass:[UIViewController class]] && [(UIViewController *)vc viewIfLoaded].window != nil) {
+                UYEPausePlayerObject(vc, visited);
+            }
+        }
+    });
+}
+
 // YTShortsProgress - https://github.com/PoomSmart/YTShortsProgress/
 %hook YTShortsPlayerViewController
 - (BOOL)shouldAlwaysEnablePlayerBar { return YES; }
 - (BOOL)shouldEnablePlayerBarOnlyOnPause { return NO; }
+- (void)viewDidAppear:(BOOL)animated { %orig; UYETrackShortsVC((id)self, YES); }
+- (void)viewDidDisappear:(BOOL)animated { %orig; UYETrackShortsVC((id)self, NO); }
 %end
 
 %hook YTReelPlayerViewController
 - (BOOL)shouldAlwaysEnablePlayerBar { return YES; }
 - (BOOL)shouldEnablePlayerBarOnlyOnPause { return NO; }
+- (void)viewDidAppear:(BOOL)animated { %orig; UYETrackShortsVC((id)self, YES); }
+- (void)viewDidDisappear:(BOOL)animated { %orig; UYETrackShortsVC((id)self, NO); }
 %end
 
 %hook YTReelPlayerViewControllerSub
 - (BOOL)shouldAlwaysEnablePlayerBar { return YES; }
 - (BOOL)shouldEnablePlayerBarOnlyOnPause { return NO; }
+- (void)viewDidAppear:(BOOL)animated { %orig; UYETrackShortsVC((id)self, YES); }
+- (void)viewDidDisappear:(BOOL)animated { %orig; UYETrackShortsVC((id)self, NO); }
 %end
 
 // Hide Shorts Cells - YTUnShorts-style filter, extended for standalone Shorts cards
@@ -2319,6 +2392,22 @@ static NSMutableArray <YTIItemSectionRenderer *> *filteredShortsArray(NSArray <Y
     if ([earlyDefaults objectForKey:kHideOnTheGoOption] == nil) {
         [earlyDefaults setBool:YES forKey:kHideOnTheGoOption];
     }
+    if ([earlyDefaults objectForKey:kPauseShortsOnLock] == nil) {
+        [earlyDefaults setBool:YES forKey:kPauseShortsOnLock];
+    }
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidEnterBackgroundNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        UYEPauseVisibleShortsIfNeeded();
+    }];
+    static int lockToken = 0;
+    notify_register_dispatch("com.apple.springboard.lockstate", &lockToken, dispatch_get_main_queue(), ^(int token) {
+        uint64_t state = 0;
+        if (notify_get_state(token, &state) == NOTIFY_STATUS_OK && state == 1) {
+            UYEPauseVisibleShortsIfNeeded();
+        }
+    });
 
 // Load uYou first so its functions are available for hooks.
 // dlopen([[NSString stringWithFormat:@"%@/Frameworks/uYou.dylib", [[NSBundle mainBundle] bundlePath]] UTF8String], RTLD_LAZY);

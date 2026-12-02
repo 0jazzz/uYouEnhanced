@@ -985,7 +985,7 @@ static float uYouSavedPlaybackRate = 0.0f;
 @end
 
 static int const UYUPivotUYouIconType = 999;
-static NSString * const UYUPivotUYouIdentifier = @"uYou";
+static NSString * const UYUPivotUYouIdentifier = @"com.miro.uyou";
 
 static id UYUPivotGet(id obj, NSString *name) {
     if (!obj || !name.length) return nil;
@@ -1085,9 +1085,15 @@ static BOOL UYUUsesIconOnlyPivotItems(NSArray *items) {
     return iconOnlyCount > fullCount;
 }
 
+static BOOL UYUIsUYouIdentifier(NSString *token) {
+    if (!token.length) return NO;
+    NSString *lower = token.lowercaseString;
+    return [lower isEqualToString:@"com.miro.uyou"] || [lower isEqualToString:@"uyou"];
+}
+
 static BOOL UYUHasUYouPivotItem(NSArray *items) {
     for (id item in items) {
-        if ([[UYUPivotToken(item, 0) lowercaseString] isEqualToString:@"uyou"]) return YES;
+        if (UYUIsUYouIdentifier(UYUPivotToken(item, 0))) return YES;
     }
     return NO;
 }
@@ -1107,15 +1113,14 @@ static NSUInteger UYUUYouInsertIndex(NSArray *items) {
         } else if ([value isKindOfClass:NSDictionary.class]) {
             identifier = value[@"id"] ?: value[@"value"] ?: value[@"identifier"];
         }
-        if ([identifier isKindOfClass:NSString.class] &&
-            [identifier.lowercaseString isEqualToString:@"uyou"]) {
+        if ([identifier isKindOfClass:NSString.class] && UYUIsUYouIdentifier(identifier)) {
             return MIN(i, items.count);
         }
     }
     return items.count;
 }
 
-static UIImage *UYUUYouPivotIcon(void) {
+static UIImage *UYUUYouPivotIcon(BOOL isSelected, UIColor *color) {
     NSString *bundlePath = [[NSBundle mainBundle] pathForResource:@"uYouBundle" ofType:@"bundle"];
     if (!bundlePath.length) {
         for (NSString *candidate in @[@"/var/jb/Library/Application Support/uYouBundle.bundle",
@@ -1129,8 +1134,10 @@ static UIImage *UYUUYouPivotIcon(void) {
     if (!bundlePath.length) return nil;
 
     NSBundle *bundle = [NSBundle bundleWithPath:bundlePath];
-    NSString *iconPath = [bundle pathForResource:@"icon_clipped" ofType:@"png"];
-    UIImage *icon = [UIImage imageWithContentsOfFile:iconPath];
+    NSString *resourceName = isSelected ? @"glyph.filled" : @"glyph";
+    NSString *iconPath = [bundle pathForResource:resourceName ofType:@"png"]
+        ?: [bundle pathForResource:@"glyph" ofType:@"png"];
+    UIImage *icon = iconPath.length ? [UIImage imageWithContentsOfFile:iconPath] : nil;
     if (!icon) return nil;
 
     CGSize size = CGSizeMake(24, 24);
@@ -1138,11 +1145,39 @@ static UIImage *UYUUYouPivotIcon(void) {
     [icon drawInRect:CGRectMake(0, 0, size.width, size.height)];
     UIImage *resized = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
-    return resized ?: icon;
+    UIImage *result = resized ?: icon;
+
+    UIColor *tint = color;
+    if (!tint) {
+        Class ytColor = %c(YTColor);
+        if (ytColor && [ytColor respondsToSelector:@selector(white1)]) {
+            tint = [ytColor white1];
+        } else {
+            tint = isSelected ? [UIColor whiteColor] : [UIColor grayColor];
+        }
+    }
+    Class qtmIcon = %c(QTMIcon);
+    if (qtmIcon && [qtmIcon respondsToSelector:@selector(tintImage:color:)]) {
+        UIImage *tinted = [qtmIcon tintImage:result color:tint];
+        if (tinted) return tinted;
+    }
+    return [result imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static id UYUMakeUYouNavigationCommand(void) {
+    Class endpointClass = %c(YTIBrowseEndpoint);
+    Class commandClass = %c(YTICommand);
+    if (!endpointClass || !commandClass) return nil;
+    id endpoint = [[endpointClass alloc] init];
+    UYUPivotSet(endpoint, @"setBrowseId:", UYUPivotUYouIdentifier);
+    id command = [[commandClass alloc] init];
+    UYUPivotSet(command, @"setBrowseEndpoint:", endpoint);
+    return command;
 }
 
 static id UYUMakeUYouPivotItem(NSArray *items) {
     id supported = nil;
+    id navCommand = UYUMakeUYouNavigationCommand();
 
     if (UYUUsesIconOnlyPivotItems(items)) {
         id itemBar = [[%c(YTIPivotBarIconOnlyItemRenderer) alloc] init];
@@ -1150,6 +1185,9 @@ static id UYUMakeUYouPivotItem(NSArray *items) {
         id icon = [[%c(YTIIcon) alloc] init];
         UYUPivotSetInt(icon, @"setIconType:", UYUPivotUYouIconType);
         UYUPivotSet(itemBar, @"setIcon:", icon);
+        if (navCommand) {
+            UYUPivotSet(itemBar, @"setNavigationEndpoint:", navCommand);
+        }
         supported = [[%c(YTIPivotBarSupportedRenderers) alloc] init];
         UYUPivotSet(supported, @"setPivotBarIconOnlyItemRenderer:", itemBar);
     }
@@ -1229,8 +1267,34 @@ static void UYUApplyUYouPivotItem(id bar, id renderer) {
 %group gUYouPivotBarIcon
 %hook YTAppPivotBarItemStyle
 - (UIImage *)pivotBarItemIconImageWithIconType:(int)type color:(UIColor *)color useNewIcons:(BOOL)isNew selected:(BOOL)isSelected {
-    if (type == UYUPivotUYouIconType) return UYUUYouPivotIcon();
+    if (type == UYUPivotUYouIconType) return UYUUYouPivotIcon(isSelected, color);
     return %orig;
+}
+- (UIImage *)pivotBarItemIconImageWithIconType:(int)type color:(UIColor *)color {
+    if (type == UYUPivotUYouIconType) return UYUUYouPivotIcon(NO, color);
+    return %orig;
+}
+%end
+%end
+
+@interface YTPivotBarViewController : UIViewController
+@end
+
+%group gUYouPivotBarSelection
+%hook YTPivotBarViewController
+- (void)didTapItemWithIconOnlyItemRenderer:(id)renderer badgeNavigationCommand:(id)badgeCommand interactionLoggingClientData:(id)clientData {
+    id obj = (id)self;
+    if (UYUIsUYouIdentifier(UYUPivotToken(renderer, 0)) && [obj respondsToSelector:@selector(adduYouVC)]) {
+        ((void (*)(id, SEL))objc_msgSend)(obj, @selector(adduYouVC));
+    }
+    %orig;
+}
+- (void)selectItemWithPivotBarItem:(id)item {
+    id obj = (id)self;
+    if (UYUIsUYouIdentifier(UYUPivotToken(item, 0)) && [obj respondsToSelector:@selector(adduYouVC)]) {
+        ((void (*)(id, SEL))objc_msgSend)(obj, @selector(adduYouVC));
+    }
+    %orig;
 }
 %end
 %end
@@ -1281,6 +1345,12 @@ static void UYUApplyUYouPivotItem(id bar, id renderer) {
     }
     if (%c(YTFloatingPivotBarView) != Nil) {
         %init(gUYouFloatingPivotBar);
+    }
+    Class pivotBarVCClass = %c(YTPivotBarViewController);
+    if (pivotBarVCClass &&
+        [pivotBarVCClass instancesRespondToSelector:@selector(selectItemWithPivotBarItem:)] &&
+        [pivotBarVCClass instancesRespondToSelector:@selector(didTapItemWithIconOnlyItemRenderer:badgeNavigationCommand:interactionLoggingClientData:)]) {
+        %init(gUYouPivotBarSelection);
     }
 
     // Varispeed fallback: only when YTPlayerViewController really implements
